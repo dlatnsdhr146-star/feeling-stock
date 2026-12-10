@@ -1,0 +1,2 @@
+# Feeling Stock — news collector
+Scheduled semiconductor/AI news archive for a private Supabase database. No credentials in this repository. GitHub Actions uses short-lived OIDC tokens bound to this repository and its main-branch workflow.
