@@ -1,6 +1,25 @@
 import os, re, json, datetime as dt, email.utils, urllib.request, urllib.parse, xml.etree.ElementTree as ET, unicodedata, sys
 from concurrent.futures import ThreadPoolExecutor
 FEEDS=[('NVIDIA Newsroom','https://nvidianews.nvidia.com/releases.xml','press_release','en'),('AMD IR','https://ir.amd.com/news-events/press-releases/rss','press_release','en'),('Samsung Newsroom','https://news.samsung.com/global/feed/rss','press_release','en'),('TrendForce','https://www.trendforce.com/feed/Semiconductors.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Energy.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Communication.html','research','en')]
+# Search feeds supplement direct publisher feeds; no paid-content bypass.
+QUERIES=[
+('Memory','(HBM OR DRAM OR NAND OR enterprise SSD) semiconductor'),
+('Foundry','(TSMC OR Samsung Foundry OR Intel Foundry OR CoWoS)'),
+('Equipment','(ASML OR Applied Materials OR Lam Research OR semiconductor equipment)'),
+('AI chips','(NVIDIA OR AMD OR Broadcom OR AI ASIC)'),
+('Cloud','(Microsoft OR Amazon AWS OR Google Cloud OR Meta OR Oracle) AI datacenter capex'),
+('Networking','(CPO OR silicon photonics OR optical transceiver OR Ethernet) AI'),
+('Power','data center (power OR cooling OR financing)'),
+('Servers','(Wiwynn OR Quanta OR Wistron OR Foxconn) AI server'),
+('Memory IR','(Micron OR SK hynix OR Kioxia OR Sandisk) earnings OR memory'),
+('Korea','반도체 (삼성전자 OR SK하이닉스 OR HBM OR 수출)'),
+('Korea equipment','반도체 (장비 OR 소부장 OR 파운드리 OR 패키징)'),
+('Statistics','(SEMI OR WSTS OR SIA OR TrendForce) semiconductor sales shipments'),
+]
+for label,q in QUERIES:
+    ko=label.startswith('Korea')
+    params={'q':q+' when:7d','hl':'ko' if ko else 'en-US','gl':'KR' if ko else 'US','ceid':'KR:ko' if ko else 'US:en'}
+    FEEDS.append(('Google News '+label,'https://news.google.com/rss/search?'+urllib.parse.urlencode(params),'news','ko' if ko else 'en'))
 SECTORS={'HBM·DRAM':r'\bhbm\d*\w*\b|\bdram\b|\bddr[456]\b|고대역폭|디램','NAND·SSD':r'\bnand\b|\bssd\b|kv cache|낸드','GPU·ASIC':r'\bgpu\b|\baccelerator\b|\bai chip|\bfpg[a]\b|\basic\b|\bepyc\b|가속기','광통신·네트워크':r'optical|ethernet|transceiver|\bcpo\b|\bnetwork\w*\b|광통신','전력·냉각':r'\bpower\b|cooling|thermal|\bhvac\b|전력|냉각','서버':r'\bserver\w*\b|\brack\b|서버','반도체 장비':r'etch|lithograph|deposition|metrology|본딩|패키징|packaging|bonding','AI 인프라':r'data cent[er]+|ai infrastructure|인프라|데이터센터|\bsemiconductor\w*\b|\bartificial intelligence\b|\bai\b'}
 TICKERS={'005930':r'\bsamsung\b|삼성전자','000660':r'\bsk hynix\b|하이닉스','MU':r'\bmicron\b|마이크론','NVDA':r'\bnvidia\b|엔비디아','AMD':r'\bamd\b','AVGO':r'\bbroadcom\b','HPE':r'\bhpe\b','SNDK':r'\bsandisk\b','TSM':r'\btsmc\b','MSFT':r'\bmicrosoft\b','AMZN':r'\bamazon\b|\baws\b','GOOGL':r'\bgoogle\b','META':r'\bmeta\b','VRT':r'\bvertiv\b','MRVL':r'\bmarvell\b'}
 def key(t):
@@ -28,27 +47,37 @@ def parse(raw,feed):
             url=next((l.attrib.get('href','') for l in e if local(l.tag)=='link' and l.attrib.get('rel','alternate')=='alternate'),'')
         u=urllib.parse.urlsplit(url)
         if not title or not key(title) or len(title)>2000 or u.scheme not in ('http','https') or not u.hostname:continue
-        tags=[k for k,v in SECTORS.items() if re.search(v,title,re.I)]
-        tickers=[k for k,v in TICKERS.items() if re.search(v,title,re.I)]
-        if not tags:continue
+        summary=re.sub(r'<[^>]+>',' ',get(e,'description','summary','content'))
+        corpus=title+' '+summary
+        tags=[k for k,v in SECTORS.items() if re.search(v,corpus,re.I)]
+        tickers=[k for k,v in TICKERS.items() if re.search(v,corpus,re.I)]
+        if not tags:
+            if kind=='press_release' or source.startswith('Google News'): tags=['미분류']
+            else: continue
         rows.append(dict(title=title,url=url,source=source,published_at=date(get(e,'pubDate','published','updated','date')),sectors=tags,tickers=tickers,language=lang,article_type=kind,title_key=key(title)))
     return rows
 def fetch(feed):
-    req=urllib.request.Request(feed[1],headers={'User-Agent':'NeukimNewsReader/1.0 (RSS reader)'})
+    req=urllib.request.Request(feed[1],headers={'User-Agent':'NeukimNewsReader/1.1 (RSS reader)','Cache-Control':'no-cache'})
     with urllib.request.urlopen(req,timeout=20) as r: raw=r.read(4_000_001)
     if len(raw)>4_000_000:raise ValueError('oversize feed')
     return parse(raw,feed)
 def main():
-    errors=[]; rows=[]; ok=0
+    errors=[]; rows=[]; ok=0; diagnostics=[]
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs=[pool.submit(fetch,f) for f in FEEDS]
         for f,j in zip(FEEDS,jobs):
-            try:rows+=j.result();ok+=1
+            try:
+                batch=j.result();rows+=batch;ok+=1
+                latest=max((x['published_at'] for x in batch if x['published_at']),default=None)
+                diagnostics.append({'source':f[0],'count':len(batch),'latest':latest})
+                if not latest or dt.datetime.fromisoformat(latest)<dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=7):
+                    errors.append({'source':f[0],'error':'stale_or_missing_publication_date'})
             except Exception as e:errors.append({'source':f[0],'feed':f[1],'error':type(e).__name__})
     unique=[]; titles=set();urls=set()
     for r in rows:
         if r['title_key'] not in titles and r['url'] not in urls:
             titles.add(r['title_key']);urls.add(r['url']);unique.append(r)
+    print(json.dumps({'feed_diagnostics':diagnostics},ensure_ascii=False),flush=True)
     audience='feeling-news-ingest-1491010760'
     token_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
     token_url+=('&' if '?' in token_url else '?')+urllib.parse.urlencode({'audience':audience})
