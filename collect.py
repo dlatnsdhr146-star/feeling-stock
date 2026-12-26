@@ -1,3 +1,4 @@
+from html.parser import HTMLParser
 import urllib.error
 import os, re, json, datetime as dt, email.utils, urllib.request, urllib.parse, xml.etree.ElementTree as ET, unicodedata, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -97,6 +98,61 @@ def diagnose(feed,result,now):
               latest_in_feed=latest,missing_dates=missing,invalid_items=invalid,state=state)
     return diag,problem
 
+COMM_RSS='https://www.trendforce.com/feed/Communication.html'
+COMM_INDEX='https://www.trendforce.com/presscenter/news/Telecommunications'
+
+class TelecomIndex(HTMLParser):
+    """Read headlines and their printed days only, never article bodies."""
+    def __init__(self):
+        super().__init__()
+        self.items={}
+        self.link=None
+        self.parts=[]
+        self.days=set()
+
+    def handle_starttag(self,tag,attrs):
+        if tag!='a':return
+        url=urllib.parse.urljoin(COMM_INDEX,dict(attrs).get('href') or '')
+        if re.fullmatch(r'https://www\.trendforce\.com/presscenter/news/\d{8}-\d+\.html',url):
+            self.link=url
+            self.parts=[]
+
+    def handle_data(self,data):
+        if self.link:self.parts.append(data)
+        for value in re.findall(r'\b\d{1,2}\s+[A-Za-z]+\s+20\d\d\b',data):
+            try:self.days.add(dt.datetime.strptime(value,'%d %B %Y').date())
+            except ValueError:pass
+
+    def handle_endtag(self,tag):
+        if tag=='a' and self.link:
+            title=' '.join(''.join(self.parts).split())
+            if title and len(title)>len(self.items.get(self.link,'')):
+                self.items[self.link]=title
+            self.link=None
+
+def telecom_index(raw,feed,now):
+    page=TelecomIndex()
+    page.feed(raw.decode('utf-8'))
+    page.close()
+    days=[]; rows=[]
+    today=now.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
+    for url,title in page.items.items():
+        day=dt.datetime.strptime(url.rsplit('/',1)[-1][:8],'%Y%m%d').date()
+        if day not in page.days or day>today or not key(title) or len(title)>2000:
+            raise ValueError('unverified headline or date')
+        days.append(day)
+        if (today-day).days>7:continue
+        tags=[k for k,v in SECTORS.items() if re.search(v,title,re.I)]
+        tickers=[k for k,v in TICKERS.items() if re.search(v,title,re.I)]
+        # The index prints only a day. Preserve the dated canonical URL, never invent a time.
+        rows.append(dict(title=title,url=url,source=feed[0],published_at=None,
+                         sectors=tags or ['미분류'],tickers=tickers,language=feed[3],
+                         article_type=feed[2],title_key=key(title)))
+    if not days:raise ValueError('no verified telecom entries')
+    return rows,dict(source=feed_label(feed),state='official_index_fallback',rss='empty_feed',
+                     received=len(days),count=len(rows),latest_day=max(days).isoformat(),
+                     precision='day',url=COMM_INDEX)
+
 def collect(feeds):
     errors=[]; rows=[]; ok=0; diagnostics=[]
     now=dt.datetime.now(dt.timezone.utc)
@@ -106,6 +162,12 @@ def collect(feeds):
             try:
                 result=j.result()
                 diag,problem=diagnose(f,result,now)
+                if problem=='empty_feed' and f[1]==COMM_RSS:
+                    fallback,diag=telecom_index(download(COMM_INDEX),f,now)
+                    rows.extend(fallback)
+                    diagnostics.append(diag)
+                    ok+=1
+                    continue
                 rows.extend(result[0])
                 diagnostics.append(diag)
                 if problem:
@@ -118,11 +180,15 @@ def collect(feeds):
                 diagnostics.append({'source':feed_label(f),'state':problem})
     return rows,ok,errors,diagnostics
 
-def fetch(feed):
-    req=urllib.request.Request(feed[1],headers={'User-Agent':'NeukimNewsReader/1.1 (RSS reader)','Cache-Control':'no-cache'})
+def download(url):
+    req=urllib.request.Request(url,headers={'User-Agent':'NeukimNewsReader/1.1 (RSS reader)','Cache-Control':'no-cache'})
     with urllib.request.urlopen(req,timeout=20) as r: raw=r.read(4_000_001)
     if len(raw)>4_000_000:raise ValueError('oversize feed')
-    return parse(raw,feed)
+    return raw
+
+def fetch(feed):
+    return parse(download(feed[1]),feed)
+
 def main():
     rows,ok,errors,diagnostics=collect(FEEDS)
     unique=[]; titles=set();urls=set()
