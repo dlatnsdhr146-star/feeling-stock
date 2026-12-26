@@ -1,3 +1,4 @@
+import urllib.error
 import os, re, json, datetime as dt, email.utils, urllib.request, urllib.parse, xml.etree.ElementTree as ET, unicodedata, sys
 from concurrent.futures import ThreadPoolExecutor
 FEEDS=[('NVIDIA Newsroom','https://nvidianews.nvidia.com/releases.xml','press_release','en'),('AMD IR','https://ir.amd.com/news-events/press-releases/rss','press_release','en'),('Samsung Newsroom','https://news.samsung.com/global/feed/rss','press_release','en'),('TrendForce','https://www.trendforce.com/feed/Semiconductors.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Energy.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Communication.html','research','en')]
@@ -37,16 +38,35 @@ def date(s):
         except ValueError:return None
     if d.tzinfo is None:d=d.replace(tzinfo=dt.timezone.utc)
     return d.astimezone(dt.timezone.utc).isoformat()
+def feed_label(feed):
+    if feed[0]=='TrendForce':
+        return 'TrendForce / '+feed[1].rsplit('/',1)[-1].split('.')[0]
+    return feed[0]
+
+def publication_date(entry):
+    # Prefer original publication metadata, regardless of XML element order.
+    for field in ('pubDate','published','date'):
+        value=date(get(entry,field))
+        if value:return value
+    return None
+
 def parse(raw,feed):
     source,_,kind,lang=feed
     root=ET.fromstring(raw); rows=[]
+    if local(root.tag) not in ('rss','feed','RDF'):
+        raise ValueError('unexpected feed format')
+    dates=[]; invalid=0
     for e in root.iter():
         if local(e.tag) not in ('item','entry'):continue
+        published=publication_date(e)
+        dates.append(published)
         title=' '.join(get(e,'title').split()); url=get(e,'link')
         if not url:
             url=next((l.attrib.get('href','') for l in e if local(l.tag)=='link' and l.attrib.get('rel','alternate')=='alternate'),'')
         u=urllib.parse.urlsplit(url)
-        if not title or not key(title) or len(title)>2000 or u.scheme not in ('http','https') or not u.hostname:continue
+        if not title or not key(title) or len(title)>2000 or u.scheme not in ('http','https') or not u.hostname:
+            invalid+=1
+            continue
         summary=re.sub(r'<[^>]+>',' ',get(e,'description','summary','content'))
         corpus=title+' '+summary
         tags=[k for k,v in SECTORS.items() if re.search(v,corpus,re.I)]
@@ -54,25 +74,57 @@ def parse(raw,feed):
         if not tags:
             if kind=='press_release' or source.startswith('Google News'): tags=['미분류']
             else: continue
-        rows.append(dict(title=title,url=url,source=source,published_at=date(get(e,'pubDate','published','updated','date')),sectors=tags,tickers=tickers,language=lang,article_type=kind,title_key=key(title)))
-    return rows
+        rows.append(dict(title=title,url=url,source=source,published_at=published,sectors=tags,tickers=tickers,language=lang,article_type=kind,title_key=key(title)))
+    return rows,dates,invalid
+
+def diagnose(feed,result,now):
+    rows,dates,invalid=result
+    latest=max((d for d in dates if d),default=None)
+    selected=max((row['published_at'] for row in rows if row['published_at']),default=None)
+    missing=dates.count(None)
+    recent=(now-dt.timedelta(days=7)).isoformat()
+    # A quiet press room is different from a broken feed. Search is explicitly when:7d.
+    problem=None
+    if not dates:problem='empty_feed'
+    elif invalid:problem='invalid_title_or_link'
+    elif missing:problem='missing_or_invalid_publication_date'
+    elif feed[0].startswith('Google News ') and latest<recent:problem='search_outside_7d'
+    if problem:state=problem
+    elif not rows:state='no_matching_articles'
+    elif selected<recent:state='no_recent_matching_articles'
+    else:state='ok'
+    diag=dict(source=feed_label(feed),received=len(dates),count=len(rows),latest=selected,
+              latest_in_feed=latest,missing_dates=missing,invalid_items=invalid,state=state)
+    return diag,problem
+
+def collect(feeds):
+    errors=[]; rows=[]; ok=0; diagnostics=[]
+    now=dt.datetime.now(dt.timezone.utc)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs=[pool.submit(fetch,f) for f in feeds]
+        for f,j in zip(feeds,jobs):
+            try:
+                result=j.result()
+                diag,problem=diagnose(f,result,now)
+                rows.extend(result[0])
+                diagnostics.append(diag)
+                if problem:
+                    errors.append({'source':feed_label(f),'feed':f[1],'error':problem})
+                else:ok+=1
+            except Exception as exc:
+                problem=('HTTP_'+str(exc.code) if isinstance(exc,urllib.error.HTTPError)
+                         else type(exc).__name__)
+                errors.append({'source':feed_label(f),'feed':f[1],'error':problem})
+                diagnostics.append({'source':feed_label(f),'state':problem})
+    return rows,ok,errors,diagnostics
+
 def fetch(feed):
     req=urllib.request.Request(feed[1],headers={'User-Agent':'NeukimNewsReader/1.1 (RSS reader)','Cache-Control':'no-cache'})
     with urllib.request.urlopen(req,timeout=20) as r: raw=r.read(4_000_001)
     if len(raw)>4_000_000:raise ValueError('oversize feed')
     return parse(raw,feed)
 def main():
-    errors=[]; rows=[]; ok=0; diagnostics=[]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs=[pool.submit(fetch,f) for f in FEEDS]
-        for f,j in zip(FEEDS,jobs):
-            try:
-                batch=j.result();rows+=batch;ok+=1
-                latest=max((x['published_at'] for x in batch if x['published_at']),default=None)
-                diagnostics.append({'source':f[0],'count':len(batch),'latest':latest})
-                if not latest or dt.datetime.fromisoformat(latest)<dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=7):
-                    errors.append({'source':f[0],'error':'stale_or_missing_publication_date'})
-            except Exception as e:errors.append({'source':f[0],'feed':f[1],'error':type(e).__name__})
+    rows,ok,errors,diagnostics=collect(FEEDS)
     unique=[]; titles=set();urls=set()
     for r in rows:
         if r['title_key'] not in titles and r['url'] not in urls:
