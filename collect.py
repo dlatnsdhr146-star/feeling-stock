@@ -1,5 +1,6 @@
 from html.parser import HTMLParser
 import urllib.error
+import time
 import os, re, json, datetime as dt, email.utils, urllib.request, urllib.parse, xml.etree.ElementTree as ET, unicodedata, sys
 from concurrent.futures import ThreadPoolExecutor
 FEEDS=[('NVIDIA Newsroom','https://nvidianews.nvidia.com/releases.xml','press_release','en'),('AMD IR','https://ir.amd.com/news-events/press-releases/rss','press_release','en'),('Samsung Newsroom','https://news.samsung.com/global/feed/rss','press_release','en'),('TrendForce','https://www.trendforce.com/feed/Semiconductors.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Energy.html','research','en'),('TrendForce','https://www.trendforce.com/feed/Communication.html','research','en')]
@@ -37,7 +38,8 @@ def date(s):
     except (ValueError,TypeError,OverflowError):
         try:d=dt.datetime.fromisoformat(s.replace('Z','+00:00'))
         except ValueError:return None
-    if d.tzinfo is None:d=d.replace(tzinfo=dt.timezone.utc)
+    # Do not invent midnight or a time zone for an incomplete publication date.
+    if d.tzinfo is None:return None
     return d.astimezone(dt.timezone.utc).isoformat()
 def feed_label(feed):
     if feed[0]=='TrendForce':
@@ -80,8 +82,10 @@ def parse(raw,feed):
 
 def diagnose(feed,result,now):
     rows,dates,invalid=result
-    latest=max((d for d in dates if d),default=None)
-    selected=max((row['published_at'] for row in rows if row['published_at']),default=None)
+    cutoff=now.astimezone(dt.timezone.utc).isoformat()
+    pending=[d for d in dates if d and d>cutoff]
+    latest=max((d for d in dates if d and d<=cutoff),default=None)
+    selected=max((row['published_at'] for row in rows if row['published_at'] and row['published_at']<=cutoff),default=None)
     missing=dates.count(None)
     recent=(now-dt.timedelta(days=7)).isoformat()
     # A quiet press room is different from a broken feed. Search is explicitly when:7d.
@@ -89,6 +93,7 @@ def diagnose(feed,result,now):
     if not dates:problem='empty_feed'
     elif invalid:problem='invalid_title_or_link'
     elif missing:problem='missing_or_invalid_publication_date'
+    elif pending:problem='future_publication_date'
     elif feed[0].startswith('Google News ') and latest<recent:problem='search_outside_7d'
     if problem:state=problem
     elif not rows:state='no_matching_articles'
@@ -96,6 +101,8 @@ def diagnose(feed,result,now):
     else:state='ok'
     diag=dict(source=feed_label(feed),received=len(dates),count=len(rows),latest=selected,
               latest_in_feed=latest,missing_dates=missing,invalid_items=invalid,state=state)
+    if pending:
+        diag.update(future_dates=len(pending),next_publication=min(pending))
     return diag,problem
 
 COMM_RSS='https://www.trendforce.com/feed/Communication.html'
@@ -155,12 +162,26 @@ def telecom_index(raw,feed,now):
 
 def collect(feeds):
     errors=[]; rows=[]; ok=0; diagnostics=[]
-    now=dt.datetime.now(dt.timezone.utc)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs=[pool.submit(fetch,f) for f in feeds]
+    # Pace distinct Google queries. Never retry a blocked request in this run.
+    blocked=False
+    def search(f):
+        nonlocal blocked
+        if blocked:return None
+        time.sleep(1)
+        try:return fetch(f)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403,429):blocked=True
+            raise
+    with ThreadPoolExecutor(max_workers=3) as pool, ThreadPoolExecutor(max_workers=1) as google:
+        jobs=[google.submit(search,f) if f[0].startswith('Google News ') else pool.submit(fetch,f) for f in feeds]
         for f,j in zip(feeds,jobs):
             try:
                 result=j.result()
+                if result is None:
+                    diagnostics.append(dict(source=feed_label(f),state='skipped_host_backoff'))
+                    errors.append(dict(source=feed_label(f),error='skipped_host_backoff'))
+                    continue
+                now=dt.datetime.now(dt.timezone.utc)
                 diag,problem=diagnose(f,result,now)
                 if problem=='empty_feed' and f[1]==COMM_RSS:
                     fallback,diag=telecom_index(download(COMM_INDEX),f,now)
@@ -168,7 +189,10 @@ def collect(feeds):
                     diagnostics.append(diag)
                     ok+=1
                     continue
-                rows.extend(result[0])
+                # A future timestamp must not be consumed by an earlier checkpoint.
+                ready=[r for r in result[0] if not r['published_at'] or r['published_at']<=now.isoformat()]
+                diag['count']=len(ready)
+                rows.extend(ready)
                 diagnostics.append(diag)
                 if problem:
                     errors.append({'source':feed_label(f),'feed':f[1],'error':problem})
@@ -204,7 +228,11 @@ def main():
     for i in range(0,max(1,len(unique)),100):
         payload={'items':unique[i:i+100],'sources_ok':ok,'errors':errors}
         req=urllib.request.Request('https://ieervhaxmaioqybqrcri.supabase.co/functions/v1/feeling-news-ingest',data=json.dumps(payload,ensure_ascii=False).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+        sent=dt.datetime.now(dt.timezone.utc).isoformat()
+        start=time.monotonic()
         with urllib.request.urlopen(req,timeout=30) as r: print(r.read().decode())
+        print(json.dumps(dict(batch=i//100+1,sent_at=sent,ack_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                              elapsed_ms=round((time.monotonic()-start)*1000))),flush=True)
     print(json.dumps({'seen':len(rows),'unique':len(unique),'sources_ok':ok,'errors':errors},ensure_ascii=False))
     return 0 if ok else 1
 if __name__=='__main__':sys.exit(main())
